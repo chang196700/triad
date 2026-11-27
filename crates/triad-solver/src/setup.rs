@@ -2,9 +2,7 @@ use crate::game::{GameCard, Position, Rules};
 use crate::{Information, Move, OpponentPolicy, Rule, SearchOptions, Side, SolveError};
 use num_rational::BigRational;
 use rand::RngCore;
-use serde::{Deserialize, Deserializer, Serialize, de};
-use std::collections::HashMap;
-use std::sync::Arc;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 const FULL_REVEAL: u8 = 0b1_1111;
 const DRAFT_SIZES: [usize; 3] = [2, 2, 1];
@@ -32,53 +30,26 @@ const ROULETTE_RULES: [Rule; 14] = [
     Rule::Draft,
 ];
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Card {
     pub sides: [u8; 4],
-    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
-    pub kind: Option<String>,
+    pub kind: u16,
 }
 
 impl<'de> Deserialize<'de> for Card {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Input {
-            Sides([Rank; 4]),
-            Card {
-                sides: [Rank; 4],
-                #[serde(rename = "type")]
-                kind: Option<String>,
-            },
-        }
-
-        let (sides, kind) = match Input::deserialize(deserializer)? {
-            Input::Sides(sides) => (sides, None),
-            Input::Card { sides, kind } => (sides, kind),
-        };
+        let (top, right, bottom, left, kind) = Deserialize::deserialize(deserializer)?;
         Ok(Self {
-            sides: sides.map(|rank| rank.0),
+            sides: [top, right, bottom, left],
             kind,
         })
     }
 }
 
-struct Rank(u8);
-
-impl<'de> Deserialize<'de> for Rank {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Input {
-            Number(u8),
-            Symbol(String),
-        }
-
-        match Input::deserialize(deserializer)? {
-            Input::Number(number) => Ok(Self(number)),
-            Input::Symbol(symbol) if symbol.eq_ignore_ascii_case("a") => Ok(Self(10)),
-            Input::Symbol(_) => Err(de::Error::custom("expected a number from 1 to 10 or A")),
-        }
+impl Serialize for Card {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let [top, right, bottom, left] = self.sides;
+        (top, right, bottom, left, self.kind).serialize(serializer)
     }
 }
 
@@ -170,7 +141,6 @@ pub struct SolveRequest {
 }
 
 type Decks = [[GameCard; 5]; 2];
-type CardFace = ([u8; 4], Option<Arc<str>>);
 
 struct Draft {
     offers: [[Vec<GameCard>; 3]; 3],
@@ -211,7 +181,6 @@ pub(crate) struct Prepared {
     roulette: Vec<WeightedRule>,
     priors: [Prior; 2],
     use_game_pools: bool,
-    type_names: Vec<Arc<str>>,
     first: First,
     policy: OpponentPolicy,
     information: Information,
@@ -219,8 +188,8 @@ pub(crate) struct Prepared {
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct ObservationKey {
-    board: [Option<(CardFace, Side)>; 9],
-    hands: [[Option<CardFace>; 5]; 2],
+    board: [Option<(GameCard, Side)>; 9],
+    hands: [[Option<GameCard>; 5]; 2],
     remaining: [u8; 2],
     revealed: [u8; 2],
     rules: u16,
@@ -254,11 +223,10 @@ impl SolveRequest {
             }
         }
 
-        let mut types = Types::default();
         let me = self
             .me
             .as_ref()
-            .map(|deck| types.deck("me", deck))
+            .map(|deck| parse_deck("me", deck))
             .transpose()?;
         if self.known_opponent.is_some()
             && (self.opponent.is_some() || self.information != Information::Observed)
@@ -275,7 +243,7 @@ impl SolveRequest {
                 if let Some(cards) = &self.known_opponent {
                     for (i, card) in cards.iter().enumerate() {
                         if let Some(card) = card {
-                            known[i] = Some(types.card(&format!("known_opponent[{i}]"), card)?);
+                            known[i] = Some(card.validate(&format!("known_opponent[{i}]"))?);
                         }
                     }
                 }
@@ -284,7 +252,7 @@ impl SolveRequest {
                 None
             };
         let opponent = match (&self.opponent, hidden_opponent) {
-            (Some(deck), _) => Some(types.deck("opponent", deck)?),
+            (Some(deck), _) => Some(parse_deck("opponent", deck)?),
             (None, Some(known)) => Some(known.map(|card| {
                 card.unwrap_or(GameCard {
                     sides: [1; 4],
@@ -299,8 +267,8 @@ impl SolveRequest {
             .as_ref()
             .map(|pools| {
                 Ok::<_, SolveError>([
-                    types.pool("pools.me", &pools.me)?,
-                    types.pool("pools.opponent", &pools.opponent)?,
+                    parse_pool("pools.me", &pools.me)?,
+                    parse_pool("pools.opponent", &pools.opponent)?,
                 ])
             })
             .transpose()?;
@@ -309,15 +277,15 @@ impl SolveRequest {
             .as_ref()
             .map(|draft| {
                 Ok::<_, SolveError>([
-                    types.draft("draft.me", &draft.me)?,
-                    types.draft("draft.opponent", &draft.opponent)?,
+                    parse_draft("draft.me", &draft.me)?,
+                    parse_draft("draft.opponent", &draft.opponent)?,
                 ])
             })
             .transpose()?;
         let priors = match &self.priors {
             Some(priors) => [
-                types.prior("priors.me", &priors.me)?,
-                types.prior("priors.opponent", &priors.opponent)?,
+                parse_prior("priors.me", &priors.me)?,
+                parse_prior("priors.opponent", &priors.opponent)?,
             ],
             None => [Prior::Random, Prior::Random],
         };
@@ -432,10 +400,6 @@ impl SolveRequest {
             }
         };
 
-        let mut type_names = vec![Arc::<str>::from(""); types.0.len()];
-        for (name, id) in types.0 {
-            type_names[usize::from(id - 1)] = Arc::from(name);
-        }
         Ok(Prepared {
             position,
             decks,
@@ -447,7 +411,6 @@ impl SolveRequest {
             roulette,
             priors,
             use_game_pools: self.priors.is_none(),
-            type_names,
             first: self.first,
             policy: self.policy,
             information: self.information,
@@ -577,137 +540,114 @@ fn known_mask(cards: &[Option<GameCard>]) -> u8 {
         .fold(0, |mask, (slot, _)| mask | (1 << slot))
 }
 
-#[derive(Default)]
-struct Types(HashMap<String, u16>);
-
-impl Types {
-    fn card(&mut self, field: &str, card: &Card) -> Result<GameCard, SolveError> {
-        for (index, side) in card.sides.iter().enumerate() {
+impl Card {
+    fn validate(&self, field: &str) -> Result<GameCard, SolveError> {
+        for (index, side) in self.sides.iter().enumerate() {
             if !(1..=10).contains(side) {
                 return Err(SolveError::new(
-                    format!("{field}.sides[{index}]"),
+                    format!("{field}[{index}]"),
                     "expected a number from 1 to 10",
                 ));
             }
         }
-        let kind = match &card.kind {
-            None => 0,
-            Some(kind) => {
-                if kind.trim().is_empty() {
-                    return Err(SolveError::new(
-                        format!("{field}.type"),
-                        "expected a nonempty type",
-                    ));
-                }
-                if let Some(id) = self.0.get(kind) {
-                    *id
-                } else {
-                    let id = u16::try_from(self.0.len() + 1)
-                        .map_err(|_| SolveError::new(field, "too many different card types"))?;
-                    self.0.insert(kind.clone(), id);
-                    id
-                }
-            }
-        };
         Ok(GameCard {
-            sides: card.sides,
-            kind,
+            sides: self.sides,
+            kind: self.kind,
         })
     }
+}
 
-    fn cards(&mut self, field: &str, cards: &[Card]) -> Result<Vec<GameCard>, SolveError> {
-        cards
-            .iter()
-            .enumerate()
-            .map(|(i, card)| self.card(&format!("{field}[{i}]"), card))
-            .collect()
+fn parse_cards(field: &str, cards: &[Card]) -> Result<Vec<GameCard>, SolveError> {
+    cards
+        .iter()
+        .enumerate()
+        .map(|(i, card)| card.validate(&format!("{field}[{i}]")))
+        .collect()
+}
+
+fn parse_deck(field: &str, cards: &[Card; 5]) -> Result<[GameCard; 5], SolveError> {
+    Ok(parse_cards(field, cards)?
+        .try_into()
+        .expect("input has five cards"))
+}
+
+fn parse_pool(field: &str, cards: &[Card]) -> Result<Vec<GameCard>, SolveError> {
+    if cards.len() < 5 {
+        return Err(SolveError::new(
+            field,
+            "expected a card pool of at least five entries",
+        ));
     }
+    parse_cards(field, cards)
+}
 
-    fn deck(&mut self, field: &str, cards: &[Card; 5]) -> Result<[GameCard; 5], SolveError> {
-        Ok(self
-            .cards(field, cards)?
-            .try_into()
-            .expect("input has five cards"))
+fn parse_draft(field: &str, input: &DraftInput) -> Result<Draft, SolveError> {
+    if input.choices.len() > 3 || input.choices.iter().any(|choice| !(1..=3).contains(choice)) {
+        return Err(SolveError::new(
+            format!("{field}.choices"),
+            "expected up to three option numbers from 1 to 3",
+        ));
     }
-
-    fn pool(&mut self, field: &str, cards: &[Card]) -> Result<Vec<GameCard>, SolveError> {
-        if cards.len() < 5 {
-            return Err(SolveError::new(
-                field,
-                "expected a card pool of at least five entries",
-            ));
+    let mut offers: [[Vec<GameCard>; 3]; 3] = Default::default();
+    let mut greedy = [1; 3];
+    for (set, (row, &size)) in input.offers.iter().zip(&DRAFT_SIZES).enumerate() {
+        for (option, cards) in row.iter().enumerate() {
+            let offer_field = format!("{field}.offers[{set}][{option}]");
+            if cards.len() != size {
+                return Err(SolveError::new(
+                    offer_field,
+                    format!("expected {size} cards in this draft option"),
+                ));
+            }
+            offers[set][option] = parse_cards(&offer_field, cards)?;
         }
-        self.cards(field, cards)
+        greedy[set] = (1..=3)
+            .max_by_key(|&option| {
+                let total: u16 = offers[set][usize::from(option - 1)]
+                    .iter()
+                    .flat_map(|card| card.sides)
+                    .map(u16::from)
+                    .sum();
+                (total, std::cmp::Reverse(option))
+            })
+            .expect("three options");
     }
+    greedy[..input.choices.len()].copy_from_slice(&input.choices);
+    Ok(Draft {
+        offers,
+        choices: input.choices.clone(),
+        greedy,
+    })
+}
 
-    fn draft(&mut self, field: &str, input: &DraftInput) -> Result<Draft, SolveError> {
-        if input.choices.len() > 3 || input.choices.iter().any(|choice| !(1..=3).contains(choice)) {
-            return Err(SolveError::new(
-                format!("{field}.choices"),
-                "expected up to three option numbers from 1 to 3",
-            ));
+fn parse_prior(field: &str, prior: &PriorInput) -> Result<Prior, SolveError> {
+    match prior {
+        PriorInput::Random => Ok(Prior::Random),
+        PriorInput::Pool { cards } => {
+            Ok(Prior::Pool(parse_pool(&format!("{field}.cards"), cards)?))
         }
-        let mut offers: [[Vec<GameCard>; 3]; 3] = Default::default();
-        let mut greedy = [1; 3];
-        for (set, (row, &size)) in input.offers.iter().zip(&DRAFT_SIZES).enumerate() {
-            for (option, cards) in row.iter().enumerate() {
-                let offer_field = format!("{field}.offers[{set}][{option}]");
-                if cards.len() != size {
+        PriorInput::Candidates { decks } => {
+            if decks.is_empty() {
+                return Err(SolveError::new(
+                    format!("{field}.decks"),
+                    "expected at least one candidate deck",
+                ));
+            }
+            let mut candidates = Vec::with_capacity(decks.len());
+            for (index, candidate) in decks.iter().enumerate() {
+                let path = format!("{field}.decks[{index}]");
+                if candidate.weight == 0 {
                     return Err(SolveError::new(
-                        offer_field,
-                        format!("expected {size} cards in this draft option"),
+                        format!("{path}.weight"),
+                        "expected a positive weight",
                     ));
                 }
-                offers[set][option] = self.cards(&offer_field, cards)?;
+                candidates.push((
+                    parse_deck(&format!("{path}.cards"), &candidate.cards)?,
+                    candidate.weight,
+                ));
             }
-            greedy[set] = (1..=3)
-                .max_by_key(|&option| {
-                    let total: u16 = offers[set][usize::from(option - 1)]
-                        .iter()
-                        .flat_map(|card| card.sides)
-                        .map(u16::from)
-                        .sum();
-                    (total, std::cmp::Reverse(option))
-                })
-                .expect("three options");
-        }
-        greedy[..input.choices.len()].copy_from_slice(&input.choices);
-        Ok(Draft {
-            offers,
-            choices: input.choices.clone(),
-            greedy,
-        })
-    }
-
-    fn prior(&mut self, field: &str, prior: &PriorInput) -> Result<Prior, SolveError> {
-        match prior {
-            PriorInput::Random => Ok(Prior::Random),
-            PriorInput::Pool { cards } => {
-                Ok(Prior::Pool(self.pool(&format!("{field}.cards"), cards)?))
-            }
-            PriorInput::Candidates { decks } => {
-                if decks.is_empty() {
-                    return Err(SolveError::new(
-                        format!("{field}.decks"),
-                        "expected at least one candidate deck",
-                    ));
-                }
-                let mut candidates = Vec::with_capacity(decks.len());
-                for (index, candidate) in decks.iter().enumerate() {
-                    let path = format!("{field}.decks[{index}]");
-                    if candidate.weight == 0 {
-                        return Err(SolveError::new(
-                            format!("{path}.weight"),
-                            "expected a positive weight",
-                        ));
-                    }
-                    candidates.push((
-                        self.deck(&format!("{path}.cards"), &candidate.cards)?,
-                        candidate.weight,
-                    ));
-                }
-                Ok(Prior::Candidates(candidates))
-            }
+            Ok(Prior::Candidates(candidates))
         }
     }
 }
@@ -1029,20 +969,12 @@ impl Prepared {
 
     pub(crate) fn observation_key(&self, state: &Position, viewer: Side) -> ObservationKey {
         let known = self.known_cards(state, viewer);
-        let describe = |card: u8| {
-            let face = state.cards[usize::from(card)];
-            let kind = face
-                .kind
-                .checked_sub(1)
-                .map(|kind| Arc::clone(&self.type_names[usize::from(kind)]));
-            (face.sides, kind)
-        };
         let hands = state
             .hands
-            .map(|deck| deck.map(|card| known[usize::from(card)].map(|_| describe(card))));
+            .map(|deck| deck.map(|card| known[usize::from(card)]));
         let board = state
             .board
-            .map(|cell| cell.map(|placed| (describe(placed.card), placed.owner)));
+            .map(|cell| cell.map(|placed| (state.cards[usize::from(placed.card)], placed.owner)));
         ObservationKey {
             board,
             hands,
@@ -1297,7 +1229,7 @@ mod tests {
     fn uniform_deck(value: u8) -> [Card; 5] {
         std::array::from_fn(|_| Card {
             sides: [value; 4],
-            kind: None,
+            kind: 0,
         })
     }
 
@@ -1393,7 +1325,7 @@ mod tests {
                     vec![
                         Card {
                             sides: [option as u8 + 1; 4],
-                            kind: None,
+                            kind: 0,
                         };
                         DRAFT_SIZES[group]
                     ]
@@ -1476,24 +1408,46 @@ mod tests {
             opponent: vec![2, 3, 4],
         });
         let opponent = request.opponent.as_mut().unwrap();
-        opponent[1].kind = Some("public".to_owned());
+        opponent[1].kind = 1;
         let first = request.prepare().unwrap();
         let opponent = request.opponent.as_mut().unwrap();
-        opponent[0].kind = Some("hidden".to_owned());
+        opponent[0].kind = 2;
         opponent[0].sides = [9, 2, 3, 4];
         let second = request.prepare().unwrap();
         assert_eq!(
             first.observation_key(&first.guide_positions()[0].0, Side::Me),
             second.observation_key(&second.guide_positions()[0].0, Side::Me),
         );
+        request.opponent.as_mut().unwrap()[1].kind = 3;
+        let third = request.prepare().unwrap();
+        assert_ne!(
+            first.observation_key(&first.guide_positions()[0].0, Side::Me),
+            third.observation_key(&third.guide_positions()[0].0, Side::Me),
+        );
     }
 
     #[test]
-    fn parses_ace_and_reports_out_of_range_edges() {
-        let card: Card = serde_json::from_value(json!(["A", 1, 2, 3])).unwrap();
+    fn parses_and_serializes_numeric_card_tuples() {
+        let input = json!([10, 1, 2, 3, 42]);
+        let card: Card = serde_json::from_value(input.clone()).unwrap();
         assert_eq!(card.sides, [10, 1, 2, 3]);
+        assert_eq!(card.kind, 42);
+        assert_eq!(serde_json::to_value(&card).unwrap(), input);
+        for invalid in [
+            json!([10, 1, 2, 3]),
+            json!([10, 1, 2, 3, 0, 0]),
+            json!(["A", 1, 2, 3, 0]),
+            json!([10, 1, 2, 3, -1]),
+            json!([10, 1, 2, 3, 65536]),
+            json!({"sides": [10, 1, 2, 3], "type": "primal"}),
+        ] {
+            assert!(
+                serde_json::from_value::<Card>(invalid.clone()).is_err(),
+                "{invalid}"
+            );
+        }
         let mut request = request(vec![]);
         request.me.as_mut().unwrap()[2].sides[3] = 11;
-        assert_eq!(request.prepare().err().unwrap().field, "me[2].sides[3]");
+        assert_eq!(request.prepare().err().unwrap().field, "me[2][3]");
     }
 }

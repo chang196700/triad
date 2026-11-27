@@ -55,8 +55,27 @@ fn assert_probabilities(output: &Value) {
 }
 
 #[test]
+fn rejects_card_encodings_outside_the_five_integer_format() {
+    let hand = [[5, 5, 5, 5, 0]; 5];
+    let mut request = json!({"me": hand, "opponent": hand});
+    for card in [
+        json!([5, 5, 5, 5]),
+        json!([5, 5, 5, 5, 0, 0]),
+        json!({"sides": [5, 5, 5, 5], "type": 0}),
+        json!(["A", 5, 5, 5, 0]),
+        json!([5, 5, 5, 5, 65536]),
+    ] {
+        request["me"][0] = card;
+        let output = solve_stdin(&request);
+        assert_eq!(output.status.code(), Some(2), "{}", request["me"][0]);
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).starts_with("me[0]"));
+    }
+}
+
+#[test]
 fn full_pregame_uses_default_policy_and_reports_both_starters() {
-    let hand = [[5, 5, 5, 5]; 5];
+    let hand = [[5, 5, 5, 5, 0]; 5];
     let request = json!({"me": hand, "opponent": hand, "rules": ["order"]});
     let output = result(solve_stdin(&request), 0);
     assert_eq!(output["information"], "full");
@@ -78,7 +97,7 @@ fn full_pregame_uses_default_policy_and_reports_both_starters() {
 
 #[test]
 fn fixed_late_position_from_stdin_accepts_each_opponent_policy() {
-    let uniform_hand = [[5, 5, 5, 5]; 5];
+    let uniform_hand = [[5, 5, 5, 5, 0]; 5];
     let mut request = json!({
         "phase": "position",
         "first": "me",
@@ -137,11 +156,11 @@ fn observed_recommendation_uses_only_the_visible_cards_and_prior() {
         .unwrap()
         .remove("known_opponent")
         .unwrap();
-    actual_opponent[4] = json!([1, 1, 1, 1]);
+    actual_opponent[4] = json!([1, 1, 1, 1, 0]);
     request["opponent"] = actual_opponent;
     let weak_hidden_card = result(solve_stdin(&request), 0);
 
-    request["opponent"][4] = json!([10, 10, 10, 10]);
+    request["opponent"][4] = json!([10, 10, 10, 10, 0]);
     let strong_hidden_card = result(solve_stdin(&request), 0);
 
     assert_eq!(weak_hidden_card["status"], "estimated");
