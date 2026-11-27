@@ -1,0 +1,8 @@
+{
+  "first": "me",
+  "policy": "optimal",
+  "rules": ["order", "roulette"],
+  "roulette": [{"rule": "same", "weight": 3}, {"rule": "reverse", "weight": 1}],
+  "me": [[9, 9, 9, 9], [9, 9, 9, 9], [9, 9, 9, 9], [9, 9, 9, 9], [9, 9, 9, 9]],
+  "opponent": [[2, 2, 2, 2], [2, 2, 2, 2], [2, 2, 2, 2], [2, 2, 2, 2], [2, 2, 2, 2]]
+}

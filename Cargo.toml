@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/triad-solver"]
+resolver = "3"
