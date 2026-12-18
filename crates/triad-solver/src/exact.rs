@@ -84,6 +84,7 @@ impl Counts {
 
 pub(crate) struct Exact {
     policy: OpponentPolicy,
+    zero_sum: bool,
     limit: u64,
     cache_limit: usize,
     pub(crate) nodes: u64,
@@ -98,6 +99,7 @@ impl Exact {
     pub(crate) fn new(policy: OpponentPolicy, node_limit: u64, cache_limit: usize) -> Self {
         Self {
             policy,
+            zero_sum: false,
             limit: node_limit,
             cache_limit,
             nodes: 0,
@@ -109,18 +111,18 @@ impl Exact {
         }
     }
 
-    pub(crate) fn analyze(&mut self, pos: &Position) -> Result<ExactValue, ()> {
-        let context = ContextKey {
-            cards: pos.cards.map(|card| (card.sides, card.kind)),
-            rules: pos.rules.0,
-        };
-        if self.context.as_ref() != Some(&context) {
-            self.minimax = Table::default();
-            self.counts = Table::default();
-            self.rational = Table::default();
-            self.context = Some(context);
-        }
+    pub(crate) fn zero_sum(node_limit: u64, cache_limit: usize) -> Self {
+        let mut search = Self::new(OpponentPolicy::Optimal, node_limit, cache_limit);
+        search.zero_sum = true;
+        search
+    }
 
+    pub(crate) fn reset_budget(&mut self) {
+        self.nodes = 0;
+    }
+
+    pub(crate) fn analyze(&mut self, pos: &Position) -> Result<ExactValue, ()> {
+        self.set_context(pos);
         if matches!(
             self.policy,
             OpponentPolicy::Optimal | OpponentPolicy::Greedy
@@ -137,6 +139,39 @@ impl Exact {
         self.analyze_rational(pos)
     }
 
+    pub(crate) fn zero_sum_outcome(&mut self, pos: &Position) -> Result<Wdl, ()> {
+        debug_assert!(self.zero_sum);
+        self.set_context(pos);
+        if !pos.rules.has(Rule::Chaos) {
+            // A full W/D/L window certifies even a cutoff at either endpoint.
+            return Ok(point_wdl(self.alpha_beta(pos, -1, 1)?.0));
+        }
+        if pos.full() || needs_forced_card(pos) {
+            return self.expectimax(pos);
+        }
+        self.visit()?;
+        // Match the labeled root's slot and cell tie order while skipping equivalent actions.
+        self.best_expected_child(
+            pos.turn,
+            weighted_actions(pos)
+                .into_iter()
+                .map(|(action, _)| pos.play(action).0),
+        )
+    }
+
+    fn set_context(&mut self, pos: &Position) {
+        let context = ContextKey {
+            cards: pos.cards.map(|card| (card.sides, card.kind)),
+            rules: pos.rules.0,
+        };
+        if self.context.as_ref() != Some(&context) {
+            self.minimax = Table::default();
+            self.counts = Table::default();
+            self.rational = Table::default();
+            self.context = Some(context);
+        }
+    }
+
     fn visit(&mut self) -> Result<(), ()> {
         if self.nodes >= self.limit {
             return Err(());
@@ -150,7 +185,11 @@ impl Exact {
             return Ok(ExactValue {
                 outcome: point_wdl(self.alpha_beta(pos, -2, 2)?.0),
                 candidates: Vec::new(),
-                variation: self.minimax_line(*pos, None)?,
+                variation: if self.zero_sum {
+                    Vec::new()
+                } else {
+                    self.minimax_line(*pos, None)?
+                },
             });
         }
         self.visit()?;
@@ -174,7 +213,11 @@ impl Exact {
         Ok(ExactValue {
             outcome: point_wdl(best_score),
             candidates,
-            variation: self.minimax_line(*pos, best)?,
+            variation: if self.zero_sum {
+                Vec::new()
+            } else {
+                self.minimax_line(*pos, best)?
+            },
         })
     }
 
@@ -417,7 +460,7 @@ impl Exact {
                 None => self.expectimax(&pos.play(action).0)?,
             };
             if pos.turn == Side::Me || matches!(self.policy, OpponentPolicy::Optimal) {
-                choose_wdl(&mut choice, &value, pos.turn);
+                choose_wdl(&mut choice, &value, pos.turn, self.zero_sum);
             } else if greedy.is_none_or(|choice| choice == action) {
                 mean.include(&value, 1);
             }
@@ -454,20 +497,12 @@ impl Exact {
             }
             mean.finish()
         } else if pos.turn == Side::Me || matches!(self.policy, OpponentPolicy::Optimal) {
-            let mut best = None;
-            for child in ordered_children(pos, weighted_actions(pos), None) {
-                let value = self.expectimax(&child.position)?;
-                let certain_win = match pos.turn {
-                    Side::Me => value.draw.is_zero() && value.loss.is_zero(),
-                    Side::Opponent => value.draw.is_zero() && value.win.is_zero(),
-                };
-                if certain_win {
-                    best = Some(value);
-                    break;
-                }
-                choose_wdl(&mut best, &value, pos.turn);
-            }
-            best.ok_or(())?
+            self.best_expected_child(
+                pos.turn,
+                ordered_children(pos, weighted_actions(pos), None)
+                    .into_iter()
+                    .map(|child| child.position),
+            )?
         } else if matches!(self.policy, OpponentPolicy::Greedy) {
             self.expectimax(&pos.play(greedy_action(pos)).0)?
         } else {
@@ -487,6 +522,26 @@ impl Exact {
             );
         }
         Ok(value)
+    }
+
+    fn best_expected_child(
+        &mut self,
+        side: Side,
+        children: impl IntoIterator<Item = Position>,
+    ) -> Result<Wdl, ()> {
+        let mut best = None;
+        for child in children {
+            let value = self.expectimax(&child)?;
+            let certain_win = match side {
+                Side::Me => value.draw.is_zero() && value.loss.is_zero(),
+                Side::Opponent => value.draw.is_zero() && value.win.is_zero(),
+            };
+            if certain_win {
+                return Ok(value);
+            }
+            choose_wdl(&mut best, &value, side, self.zero_sum);
+        }
+        best.ok_or(())
     }
 }
 
@@ -523,8 +578,16 @@ impl Mean {
     }
 }
 
-fn choose_wdl(best: &mut Option<Wdl>, value: &Wdl, side: Side) {
+fn choose_wdl(best: &mut Option<Wdl>, value: &Wdl, side: Side, zero_sum: bool) {
     if best.as_ref().is_none_or(|old| {
+        if zero_sum {
+            let order = (&value.win - &value.loss).cmp(&(&old.win - &old.loss));
+            return if side == Side::Me {
+                order == Ordering::Greater
+            } else {
+                order == Ordering::Less
+            };
+        }
         let wins = if side == Side::Me {
             value.win.cmp(&old.win)
         } else {
@@ -753,6 +816,7 @@ mod tests {
                     &mut best,
                     &exhaustive(&position.play(action).0, policy),
                     position.turn,
+                    false,
                 );
             }
             return best.unwrap();
@@ -818,6 +882,27 @@ mod tests {
     }
 
     #[test]
+    fn outcome_only_skips_labels_with_the_same_deterministic_value() {
+        let mut labeled_nodes = 0;
+        let mut outcome_nodes = 0;
+        for first in [Side::Me, Side::Opponent] {
+            for moves in [0, 3, 4] {
+                let position = game(first, &[Rule::Order, Rule::Reverse], moves);
+                let mut search = Exact::zero_sum(500_000, 512);
+                let labeled = search.analyze(&position).unwrap();
+                labeled_nodes += search.nodes;
+                let mut search = Exact::zero_sum(500_000, 512);
+                assert_eq!(
+                    search.zero_sum_outcome(&position).unwrap(),
+                    labeled.outcome
+                );
+                outcome_nodes += search.nodes;
+            }
+        }
+        assert!(outcome_nodes < labeled_nodes);
+    }
+
+    #[test]
     fn chaos_considers_the_card_draw_before_the_placement_decision() {
         let position = game(Side::Me, &[Rule::Chaos, Rule::Plus], 5);
         for policy in [
@@ -835,6 +920,19 @@ mod tests {
             assert_eq!(chosen.candidates.len(), forced.legal_actions().len());
             assert_eq!(chosen.outcome, exhaustive(&forced, policy));
         }
+    }
+
+    #[test]
+    fn zero_sum_objective_compares_win_minus_loss() {
+        let decisive = Wdl::from_counts(5, 0, 5);
+        let safer = Wdl::from_counts(4, 6, 0);
+        let mut best = Some(decisive.clone());
+        choose_wdl(&mut best, &safer, Side::Me, false);
+        assert_eq!(best, Some(decisive.clone()));
+        choose_wdl(&mut best, &safer, Side::Me, true);
+        assert_eq!(best, Some(safer));
+        choose_wdl(&mut best, &decisive, Side::Opponent, true);
+        assert_eq!(best, Some(decisive));
     }
 
     #[test]

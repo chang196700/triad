@@ -8,7 +8,10 @@ use serde::{Deserialize, Serialize};
 mod approximate;
 mod exact;
 mod game;
+#[cfg(feature = "python")]
+mod python;
 mod setup;
+pub mod simulation;
 mod solve;
 
 pub use setup::*;

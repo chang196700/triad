@@ -3,6 +3,12 @@ name = "triad-solver"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+python = ["dep:pyo3"]
+
 [[bin]]
 name = "triad"
 path = "src/main.rs"
@@ -12,8 +18,9 @@ arrayvec = "0.7"
 num-bigint = "0.4"
 num-rational = "0.4"
 num-traits = "0.2"
+pyo3 = { version = "0.27", features = ["extension-module"], optional = true }
 rand = "0.9"
-rand_chacha = "0.9"
+rand_chacha = { version = "0.9", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_path_to_error = "0.1"

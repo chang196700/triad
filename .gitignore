@@ -1,1 +1,6 @@
 /target/
+/.venv*/
+/python/triad_ml/_native*.so
+/runs/
+__pycache__/
+/.pytest_cache/

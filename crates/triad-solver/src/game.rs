@@ -1,9 +1,10 @@
 use arrayvec::ArrayVec;
+use serde::{Deserialize, Serialize};
 
 use crate::{Rule, Side};
 
-const ALL_CARDS: u8 = 0b1_1111;
-const MAX_REMATCHES: u8 = 5;
+pub(crate) const ALL_CARDS: u8 = 0b1_1111;
+pub(crate) const MAX_REMATCHES: u8 = 5;
 const MISSING: u8 = 9;
 const NEIGHBORS: [[u8; 4]; 9] = [
     [MISSING, 1, 3, MISSING],
@@ -17,7 +18,7 @@ const NEIGHBORS: [[u8; 4]; 9] = [
     [5, MISSING, MISSING, 7],
 ];
 
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Rules(pub u16);
 
 impl Rules {
@@ -34,13 +35,13 @@ impl Rules {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub(crate) struct GameCard {
     pub(crate) sides: [u8; 4],
     pub(crate) kind: u16,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Placed {
     pub(crate) card: u8,
     pub(crate) owner: Side,
@@ -52,7 +53,7 @@ pub(crate) struct Action {
     pub(crate) cell: u8,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Position {
     pub(crate) cards: [GameCard; 10],
     pub(crate) hands: [[u8; 5]; 2],

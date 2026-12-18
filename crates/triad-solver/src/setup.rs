@@ -6,7 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 const FULL_REVEAL: u8 = 0b1_1111;
 const DRAFT_SIZES: [usize; 3] = [2, 2, 1];
-const THREE_REVEALS: [u8; 10] = [7, 11, 13, 14, 19, 21, 22, 25, 26, 28];
+pub(crate) const THREE_REVEALS: [u8; 10] = [7, 11, 13, 14, 19, 21, 22, 25, 26, 28];
 const CONFLICTS: [(Rule, Rule); 4] = [
     (Rule::AllOpen, Rule::ThreeOpen),
     (Rule::Order, Rule::Chaos),
@@ -713,7 +713,16 @@ impl Prepared {
         }
 
         let mut starts = Vec::new();
-        if self.enumerate(limit, &mut Vec::new(), certain(), &mut starts) {
+        if enumerate_starts(
+            limit,
+            &mut Vec::new(),
+            certain(),
+            &mut starts,
+            &mut |choose| {
+                self.build_start([None; 2], None, None, true, choose)
+                    .filter(|position| self.exact_visible(position))
+            },
+        ) {
             Ok(Some(starts))
         } else {
             Ok(None)
@@ -745,7 +754,7 @@ impl Prepared {
             return Vec::new();
         }
         let ready = |first| {
-            self.build_start([None; 2], None, true, |_| Some(first))
+            self.build_start([None; 2], None, None, true, |_| Some(first))
                 .expect("known setup resolves")
         };
         if self.first.fixed().is_some() {
@@ -766,59 +775,22 @@ impl Prepared {
                 })
     }
 
-    fn enumerate(
-        &self,
-        limit: usize,
-        path: &mut Vec<usize>,
-        chance: BigRational,
-        starts: &mut Vec<(Position, BigRational)>,
-    ) -> bool {
-        if starts.len() == limit {
-            return false;
-        }
-        let mut taken = 0;
-        let mut event = None;
-        let position = self.build_start([None; 2], None, true, |weights| {
-            if let Some(&selected) = path.get(taken) {
-                taken += 1;
-                Some(selected)
-            } else {
-                event = Some(weights);
-                None
-            }
-        });
-        if let Some(position) = position {
-            if !self.exact_visible(&position) {
-                return false;
-            }
-            starts.push((position, chance));
-            return true;
-        }
-
-        let weights = event.expect("an unresolved outcome recorded the chance event");
-        let total = weights.total();
-        for option in 0..weights.len() {
-            let probability = BigRational::new(weights.get(option).into(), total.into());
-            path.push(option);
-            let complete = self.enumerate(limit, path, &chance * probability, starts);
-            path.pop();
-            if !complete {
-                return false;
-            }
-        }
-        true
-    }
-
     pub(crate) fn sample_start(
         &self,
         rng: &mut impl RngCore,
         my_draft: Option<[u8; 3]>,
         opponent_draft: Option<[u8; 3]>,
     ) -> Result<Position, SolveError> {
-        for (i, (field, picks)) in [("draft.me", my_draft), ("draft.opponent", opponent_draft)]
-            .into_iter()
-            .enumerate()
-        {
+        self.sample_start_with(rng, [my_draft, opponent_draft], None)
+    }
+
+    fn training_options(
+        &self,
+        picks: [Option<[u8; 3]>; 2],
+        resolved_opponent: Option<[Card; 5]>,
+    ) -> Result<Option<[GameCard; 5]>, SolveError> {
+        for (i, field) in ["draft.me", "draft.opponent"].into_iter().enumerate() {
+            let picks = picks[i];
             if let Some(picks) = picks
                 && picks.iter().any(|pick| !(1..=3).contains(pick))
             {
@@ -836,21 +808,108 @@ impl Prepared {
                 ));
             }
         }
+        if self.position.is_some() && resolved_opponent.is_some() {
+            return Err(SolveError::new(
+                "resolved_opponent",
+                "a resolved opponent deck override requires pregame phase",
+            ));
+        }
+        let resolved = resolved_opponent
+            .as_ref()
+            .map(|deck| parse_deck("resolved_opponent", deck))
+            .transpose()?;
+        if let (Some(deck), Some(known)) = (&resolved, &self.hidden_opponent)
+            && !matches_shown(deck, known)
+        {
+            return Err(SolveError::new(
+                "resolved_opponent",
+                "the deck must match known opponent slots",
+            ));
+        }
+        Ok(resolved)
+    }
+
+    pub(crate) fn sample_start_with(
+        &self,
+        rng: &mut impl RngCore,
+        picks: [Option<[u8; 3]>; 2],
+        resolved_opponent: Option<[Card; 5]>,
+    ) -> Result<Position, SolveError> {
+        let resolved = self.training_options(picks, resolved_opponent)?;
         if let Some(position) = self.position {
             return Ok(self.sample_guide_position(&position, rng));
         }
-        let opponent_deck = self
-            .hidden_opponent
-            .as_ref()
-            .map(|known| self.priors[1].complete(known, rng));
+        let opponent_deck = match resolved {
+            Some(_) => None,
+            None => self
+                .hidden_opponent
+                .as_ref()
+                .map(|known| self.priors[1].complete(known, rng)),
+        };
         Ok(self
             .build_start(
-                [my_draft, opponent_draft],
+                picks,
                 opponent_deck,
+                resolved,
                 false,
                 |weights| Some(weights.sample(rng)),
             )
             .expect("sampling resolves every setup outcome"))
+    }
+
+    pub(crate) fn training_starts(
+        &self,
+        limit: usize,
+        picks: [Option<[u8; 3]>; 2],
+        resolved_opponent: Option<[Card; 5]>,
+    ) -> Result<Option<Vec<(Position, BigRational)>>, SolveError> {
+        let resolved = self.training_options(picks, resolved_opponent)?;
+        let mut opponent_decks = vec![(None, certain())];
+        if let Some(known) = &self.hidden_opponent
+            && known.iter().any(Option::is_none)
+            && resolved.is_none()
+        {
+            let Prior::Candidates(candidates) = &self.priors[1] else {
+                return Ok(None);
+            };
+            let matching: Vec<_> = candidates
+                .iter()
+                .filter(|(deck, _)| matches_shown(deck, known))
+                .collect();
+            let total: u64 = matching.iter().map(|(_, weight)| u64::from(*weight)).sum();
+            opponent_decks = matching
+                .into_iter()
+                .map(|(deck, weight)| {
+                    (
+                        Some(*deck),
+                        BigRational::new((*weight).into(), total.into()),
+                    )
+                })
+                .collect();
+        }
+        let mut starts = Vec::new();
+        for (opponent_deck, weight) in opponent_decks {
+            let complete = enumerate_starts(
+                limit,
+                &mut Vec::new(),
+                weight,
+                &mut starts,
+                &mut |choose| {
+                    if let Some(mut position) = self.position {
+                        if let Some(deck) = opponent_deck {
+                            position.cards[5..].copy_from_slice(&deck);
+                        }
+                        Some(position)
+                    } else {
+                        self.build_start(picks, opponent_deck, resolved, false, choose)
+                    }
+                },
+            );
+            if !complete {
+                return Ok(None);
+            }
+        }
+        Ok(Some(starts))
     }
 
     pub(crate) fn sample_guide_position(
@@ -870,6 +929,7 @@ impl Prepared {
         &self,
         picks: [Option<[u8; 3]>; 2],
         opponent_deck: Option<[GameCard; 5]>,
+        resolved_opponent: Option<[GameCard; 5]>,
         exact: bool,
         mut choose: impl FnMut(Weights) -> Option<usize>,
     ) -> Option<Position> {
@@ -906,7 +966,10 @@ impl Prepared {
                 .expect("validated random requires card pools");
             [
                 draw_deck(&pools[0], &mut choose)?,
-                draw_deck(&pools[1], &mut choose)?,
+                match resolved_opponent {
+                    Some(deck) => deck,
+                    None => draw_deck(&pools[1], &mut choose)?,
+                },
             ]
         } else if rules.contains(&Rule::Draft) {
             let drafts = self
@@ -928,10 +991,16 @@ impl Prepared {
                 };
                 Some(draft.deck(selection))
             };
-            [deck_for(0, &mut choose)?, deck_for(1, &mut choose)?]
+            [
+                deck_for(0, &mut choose)?,
+                match resolved_opponent {
+                    Some(deck) => deck,
+                    None => deck_for(1, &mut choose)?,
+                },
+            ]
         } else {
             let mut decks = self.decks.expect("validated rules require preset decks");
-            if let Some(deck) = opponent_deck {
+            if let Some(deck) = resolved_opponent.or(opponent_deck) {
                 decks[1] = deck;
             }
             if let Some(known) = self.hidden_opponent.as_ref() {
@@ -1039,6 +1108,47 @@ impl Prepared {
         }
         sampled
     }
+}
+
+fn enumerate_starts(
+    limit: usize,
+    path: &mut Vec<usize>,
+    chance: BigRational,
+    starts: &mut Vec<(Position, BigRational)>,
+    build: &mut impl FnMut(&mut dyn FnMut(Weights) -> Option<usize>) -> Option<Position>,
+) -> bool {
+    if starts.len() == limit {
+        return false;
+    }
+    let mut taken = 0;
+    let mut event = None;
+    let position = build(&mut |weights| {
+        if let Some(&selected) = path.get(taken) {
+            taken += 1;
+            Some(selected)
+        } else {
+            event = Some(weights);
+            None
+        }
+    });
+    if let Some(position) = position {
+        starts.push((position, chance));
+        return true;
+    }
+    let Some(weights) = event else {
+        return false;
+    };
+    let total = weights.total();
+    for option in 0..weights.len() {
+        let probability = BigRational::new(weights.get(option).into(), total.into());
+        path.push(option);
+        let complete = enumerate_starts(limit, path, &chance * probability, starts, build);
+        path.pop();
+        if !complete {
+            return false;
+        }
+    }
+    true
 }
 
 impl Prior {

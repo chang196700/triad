@@ -1,0 +1,52 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "triad-ml"
+version = "0.1.0"
+description = "Neural models and training for the Triple Triad solver"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "numpy>=2.2,<3",
+    "onnx>=1.19,<2",
+    "onnxscript>=0.5,<1",
+]
+
+[project.optional-dependencies]
+cpu = ["torch==2.11.0", "onnxruntime==1.26.0"]
+cuda = ["torch==2.11.0", "onnxruntime-gpu==1.26.0"]
+
+[project.scripts]
+triad-ml = "triad_ml.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8.4,<10"]
+
+[tool.maturin]
+manifest-path = "crates/triad-solver/Cargo.toml"
+features = ["python"]
+profile = "release"
+python-source = "python"
+module-name = "triad_ml._native"
+
+[tool.uv]
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+conflicts = [[{ extra = "cpu" }, { extra = "cuda" }]]
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cpu", extra = "cpu" },
+    { index = "pytorch-cu128", extra = "cuda" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
